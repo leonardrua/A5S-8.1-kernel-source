@@ -227,6 +227,8 @@ static const unsigned char sy7806_flash_level[OPPO_LEVEL_NUM] = {
 
 static volatile unsigned char oppo_reg_enable;
 static volatile int oppo_level_ch1 = -1;
+/* scenario requested by userspace via FLASH_IOC_SET_SCENARIO */
+static int oppo_scenario;
 static volatile int oppo_level_ch2 = -1;
 
 static int oppo_is_torch(int level)
@@ -563,6 +565,12 @@ static int oppo_ioctl(unsigned int cmd, unsigned long arg)
 		pr_info("FLASH_IOC_SET_DUTY(%d): %d\n",
 				channel, (int)fl_arg->arg);
 		oppo_set_level(channel, fl_arg->arg);
+		break;
+
+	case FLASH_IOC_SET_SCENARIO:
+		pr_info("FLASH_IOC_SET_SCENARIO(%d): %d\n",
+				channel, (int)fl_arg->arg);
+		oppo_scenario = fl_arg->arg;
 		break;
 
 	case FLASH_IOC_SET_ONOFF:
