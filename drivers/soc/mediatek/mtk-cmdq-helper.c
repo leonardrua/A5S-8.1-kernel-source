@@ -244,18 +244,19 @@ static int cmdq_pkt_append_command(struct cmdq_pkt *pkt, enum cmdq_code code,
 	u32 arg_a, u32 arg_b)
 {
 	u64 *cmd_ptr;
-	int err;
-	struct cmdq_pkt_buffer *buf;
 
 	if (WARN_ON(cmdq_pkt_is_finalized(pkt)))
 		return -EBUSY;
-	if (unlikely(pkt->cmd_buf_size + CMDQ_INST_SIZE > pkt->buf_size)) {
-		err = cmdq_pkt_realloc_cmd_buffer(pkt, pkt->buf_size << 1);
-		if (err < 0)
-			return err;
-	}
-	buf = list_first_entry(&pkt->buf, typeof(*buf), list_entry);
-	cmd_ptr = buf->va_base + pkt->cmd_buf_size;
+	/* A packet may span several CMDQ_CMD_BUFFER_SIZE buffers linked by
+	 * jumps. Never write at the global offset inside the first buffer:
+	 * resolve the buffer holding cmd_buf_size instead, and refuse to
+	 * write past the allocated buffers.
+	 */
+	if (unlikely(pkt->avail_buf_size < CMDQ_INST_SIZE))
+		return -ENOMEM;
+	cmd_ptr = cmdq_pkt_get_va_by_offset(pkt, pkt->cmd_buf_size);
+	if (unlikely(!cmd_ptr))
+		return -ENOMEM;
 	(*cmd_ptr) = (u64)((code << CMDQ_OP_CODE_SHIFT) | arg_a) << 32 | arg_b;
 	pkt->avail_buf_size -= CMDQ_INST_SIZE;
 	pkt->cmd_buf_size += CMDQ_INST_SIZE;
