@@ -2076,6 +2076,40 @@ u32 cmdqCoreReadWriteAddress(dma_addr_t pa)
 
 	return value;
 }
+void cmdqCoreReadWriteAddressBatch(u32 *addrs, u32 count, u32 *val_out)
+{
+	struct WriteAddrStruct *pWriteAddr, *cur_waddr = NULL;
+	unsigned long flags = 0L;
+	u32 i;
+	dma_addr_t pa;
+
+	spin_lock_irqsave(&cmdq_write_addr_lock, flags);
+
+	for (i = 0; i < count; i++) {
+		pa = addrs[i];
+
+		if (!cur_waddr || pa < cur_waddr->pa ||
+			pa >= cur_waddr->pa + cur_waddr->count * sizeof(u32)) {
+			cur_waddr = NULL;
+			list_for_each_entry(pWriteAddr,
+				&cmdq_ctx.writeAddrList, list_node) {
+				if (pa < pWriteAddr->pa || pa >= pWriteAddr->pa +
+					pWriteAddr->count * sizeof(u32))
+					continue;
+				cur_waddr = pWriteAddr;
+				break;
+			}
+		}
+
+		if (cur_waddr)
+			val_out[i] = *((u32 *)(cur_waddr->va +
+				(pa - cur_waddr->pa)));
+		else
+			val_out[i] = 0;
+	}
+
+	spin_unlock_irqrestore(&cmdq_write_addr_lock, flags);
+}
 
 u32 cmdqCoreWriteWriteAddress(dma_addr_t pa, u32 value)
 {

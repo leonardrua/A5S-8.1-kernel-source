@@ -3754,3 +3754,54 @@ s32 cmdqRecWriteAndReleaseResource(struct cmdqRecStruct *handle,
 		value, mask);
 }
 
+
+/* MDP async-job op helpers, ported from the CPH2185 Q kernel tree. */
+#define CMDQ_GET_ARG_B(arg)		(((arg) & GENMASK(31, 16)) >> 16)
+#define CMDQ_GET_ARG_C(arg)		((arg) & GENMASK(15, 0))
+
+s32 cmdq_op_acquire(struct cmdqRecStruct *handle, enum cmdq_event event)
+{
+	s32 arg_a = cmdq_get_event_op_id(event);
+	u32 arg_b;
+
+	if (arg_a < 0 || arg_a >= CMDQ_MAX_HW_EVENT_COUNT || !handle)
+		return -EINVAL;
+
+	/*
+	 * WFE arg_b
+	 * bit 0-11: wait value
+	 * bit 15: 1 - wait, 0 - no wait
+	 * bit 16-27: update value
+	 * bit 31: 1 - update, 0 - no update
+	 */
+	arg_b = CMDQ_WFE_UPDATE | CMDQ_WFE_UPDATE_VALUE | CMDQ_WFE_WAIT;
+	return cmdq_append_command(handle, CMDQ_CODE_WFE, arg_a,
+		CMDQ_GET_ARG_B(arg_b), 0, 0);
+}
+
+s32 cmdq_op_write_from_reg(struct cmdqRecStruct *handle,
+	u32 write_reg, u32 from_reg)
+{
+	s32 status;
+
+	if (!handle)
+		return -EINVAL;
+
+	do {
+		status = cmdq_op_read_reg(handle, from_reg,
+			&handle->arg_value, ~0);
+		CMDQ_CHECK_AND_BREAK_STATUS(status);
+
+		status = cmdq_op_write_reg(handle, write_reg,
+			handle->arg_value, ~0);
+	} while (0);
+
+	return status;
+}
+
+s32 cmdq_op_write_reg_ex(struct cmdqRecStruct *handle, u32 addr,
+	CMDQ_VARIABLE argument, u32 mask)
+{
+	/* the 8.1 core's cmdq_op_write_reg() already supports masked writes */
+	return cmdq_op_write_reg(handle, addr, argument, mask);
+}

@@ -3010,3 +3010,143 @@ void cmdq_mdp_platform_function_setting(void)
 }
 #endif
 
+#include "mdp_base.h"
+u32 cmdq_mdp_get_hw_reg(enum MDP_ENG_BASE base, u16 offset)
+{
+	if (offset > 0x1000) {
+		CMDQ_ERR("%s: invalid offset:%#x\n", __func__, offset);
+		return 0;
+	}
+	offset &= ~0x3;
+	if (base >= ENGBASE_COUNT) {
+		CMDQ_ERR("%s: invalid engine:%u, offset:%#x\n",
+			__func__, base, offset);
+		return 0;
+	}
+	if (mdp_base[base] == cmdq_dev_get_module_base_PA_GCE() &&
+		offset != 0x90) {
+		CMDQ_ERR("%s: invalid engine:%u, offset:%#x\n",
+			__func__, base, offset);
+		return 0;
+	}
+	return mdp_base[base] + offset;
+}
+
+u32 cmdq_mdp_get_hw_port(enum MDP_ENG_BASE base)
+{
+	if (base >= ENGBASE_COUNT) {
+		CMDQ_ERR("%s: invalid engine:%u\n", __func__, base);
+		return 0;
+	}
+	return mdp_engine_port[base];
+}
+
+
+/* MDP async-job support: ported from the CPH2185 Q kernel tree and adapted
+ * to the 8.1 CMDQ core (no packet buffer pool, no inorder hint, no
+ * profile_exec field; secure-path ISP metadata is not present here).
+ */
+s32 cmdq_mdp_handle_create(struct cmdqRecStruct **handle_out)
+{
+	struct cmdqRecStruct *handle = NULL;
+	s32 status;
+
+	status = cmdq_task_create(CMDQ_SCENARIO_USER_MDP, &handle);
+	if (status < 0) {
+		CMDQ_ERR("%s task create fail: %d\n", __func__, status);
+		return status;
+	}
+
+	*handle_out = handle;
+
+	return 0;
+}
+
+s32 cmdq_mdp_handle_flush(struct cmdqRecStruct *handle)
+{
+	s32 status;
+
+	CMDQ_LOG("%s %llx\n", __func__, handle->engineFlag);
+
+	/* The 8.1 CMDQ core finalizes the packet on dispatch. */
+	handle->finalized = true;
+
+	CMDQ_LOG("%s flush impl\n", __func__);
+	status = cmdq_mdp_flush_async_impl(handle);
+	return status;
+}
+
+s32 cmdq_mdp_handle_sec_setup(struct cmdqSecDataStruct *secData,
+			struct cmdqRecStruct *handle)
+{
+#ifdef CMDQ_SECURE_PATH_SUPPORT
+	u32 metadata_length;
+	void *p_metadatas;
+
+	if (!secData || !secData->is_secure)
+		return 0;
+
+	cmdq_task_set_secure(handle, secData->is_secure);
+	handle->secData.enginesNeedDAPC = secData->enginesNeedDAPC;
+	handle->secData.enginesNeedPortSecurity =
+		secData->enginesNeedPortSecurity;
+	handle->secData.addrMetadataCount = secData->addrMetadataCount;
+
+	if (!handle->secData.addrMetadataCount)
+		return 0;
+
+	metadata_length = (handle->secData.addrMetadataCount) *
+		sizeof(struct cmdqSecAddrMetadataStruct);
+	p_metadatas = kzalloc(metadata_length, GFP_KERNEL);
+	if (!p_metadatas) {
+		CMDQ_ERR("Can't alloc secData buffer count:%d size:%d\n",
+			 handle->secData.addrMetadataCount,
+			 metadata_length);
+		return -ENOMEM;
+	}
+	copy_from_user(p_metadatas, CMDQ_U32_PTR(secData->addrMetadatas),
+		metadata_length);
+	handle->secData.addrMetadatas =
+		(cmdqU32Ptr_t)(unsigned long)p_metadatas;
+	return 0;
+#else
+	return 0;
+#endif
+}
+
+u32 cmdq_mdp_handle_get_instr_count(struct cmdqRecStruct *handle)
+{
+	return handle->pkt->cmd_buf_size / CMDQ_INST_SIZE;
+}
+
+void cmdq_mdp_meta_replace_sec_addr(struct op_meta *metas,
+			struct mdp_submit *user_job,
+			struct cmdqRecStruct *handle)
+{
+	/* disabled upstream: secure MDP metadata rewriting */
+}
+
+s32 cmdq_mdp_update_sec_addr_index(struct cmdqRecStruct *handle,
+	u32 sec_handle, u32 index, u32 instr_index)
+{
+#ifdef CMDQ_SECURE_PATH_SUPPORT
+	struct cmdqSecAddrMetadataStruct *addr;
+
+	if (!handle->secData.is_secure) {
+		CMDQ_ERR("%s invalid index %d, handle no sec\n",
+			__func__, index);
+		return -EINVAL;
+	}
+	if (index >= handle->secData.addrMetadataCount) {
+		CMDQ_ERR("%s invalid index %d >= %d\n", __func__,
+			index, handle->secData.addrMetadataCount);
+		return -EINVAL;
+	}
+	addr = (struct cmdqSecAddrMetadataStruct *)
+		(unsigned long)handle->secData.addrMetadatas;
+	addr[index].instrIndex = instr_index;
+	CMDQ_MSG("%s update %x[%d] to:%d\n", __func__,
+		sec_handle, index, instr_index);
+#endif
+	return 0;
+}

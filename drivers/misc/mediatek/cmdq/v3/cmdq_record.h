@@ -173,6 +173,10 @@ s32 cmdqRecDisablePrefetch(struct cmdqRecStruct *handle);
  */
 s32 cmdq_op_write_reg(struct cmdqRecStruct *handle, u32 addr,
 	CMDQ_VARIABLE argument, u32 mask);
+s32 cmdq_op_write_reg_ex(struct cmdqRecStruct *handle, u32 addr,
+	CMDQ_VARIABLE argument, u32 mask);
+s32 cmdq_op_write_from_reg(struct cmdqRecStruct *handle,
+	u32 write_reg, u32 from_reg);
 s32 cmdqRecWrite(struct cmdqRecStruct *handle, u32 addr, u32 value, u32 mask);
 
 /* Append write command to the update secure buffer address in secure path
@@ -218,6 +222,7 @@ s32 cmdqRecPoll(struct cmdqRecStruct *handle, u32 addr, u32 value, u32 mask);
  *     0 for success; else the error code is returned
  */
 s32 cmdq_op_wait(struct cmdqRecStruct *handle, enum cmdq_event event);
+s32 cmdq_op_acquire(struct cmdqRecStruct *handle, enum cmdq_event event);
 s32 cmdqRecWait(struct cmdqRecStruct *handle, enum cmdq_event event);
 
 /* like cmdq_op_wait, but won't clear the event after

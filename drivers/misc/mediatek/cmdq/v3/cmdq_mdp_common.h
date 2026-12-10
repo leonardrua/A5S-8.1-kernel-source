@@ -220,4 +220,40 @@ void testcase_clkmgr_mdp(void);
 /* Platform virtual function setting */
 void cmdq_mdp_platform_function_setting(void);
 
+// MT6765 MDP/ISP engine base addresses (from the CPH2185 Q kernel tree).
+// The order is the userspace ABI used by libdpframework in the stock HAL.
+enum MDP_ENG_BASE {
+	ENGBASE_MMSYS_CONFIG,
+	ENGBASE_MDP_RDMA0,
+	ENGBASE_MDP_CCORR0,
+	ENGBASE_MDP_RSZ0,
+	ENGBASE_MDP_RSZ1,
+	ENGBASE_MDP_WDMA,
+	ENGBASE_MDP_WROT0,
+	ENGBASE_MDP_TDSHP0,
+	ENGBASE_MDP_COLOR0,
+	ENGBASE_MMSYS_MUTEX,
+	ENGBASE_ISP_CAMSYS,
+	ENGBASE_ISP_CAM,
+	ENGBASE_ISP_CAM_DMA,
+	ENGBASE_IMGSYS,
+	ENGBASE_ISP_DIP1,
+	ENGBASE_COUNT
+};
+
+u32 cmdq_mdp_get_hw_reg(enum MDP_ENG_BASE base, u16 offset);
+u32 cmdq_mdp_get_hw_port(enum MDP_ENG_BASE base);
+
+s32 cmdq_mdp_handle_create(struct cmdqRecStruct **handle_out);
+s32 cmdq_mdp_handle_flush(struct cmdqRecStruct *handle);
+s32 cmdq_mdp_handle_sec_setup(struct cmdqSecDataStruct *secData,
+	struct cmdqRecStruct *handle);
+u32 cmdq_mdp_handle_get_instr_count(struct cmdqRecStruct *handle);
+struct op_meta;
+struct mdp_submit;
+void cmdq_mdp_meta_replace_sec_addr(struct op_meta *metas,
+	struct mdp_submit *user_job, struct cmdqRecStruct *handle);
+s32 cmdq_mdp_update_sec_addr_index(struct cmdqRecStruct *handle,
+	u32 sec_handle, u32 index, u32 instr_index);
+
 #endif				/* __CMDQ_MDP_COMMON_H__ */
