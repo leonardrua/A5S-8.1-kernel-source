@@ -41,7 +41,7 @@
 #include "cmdq_device.h"
 #include "mdp_m4u.h"
 
-static void mdp_free_readback_slots_by_node(struct cmdqFileNodeStruct *pNode);
+
 
 static int mdp_limit_open(struct inode *pInode, struct file *pFile)
 {
@@ -95,16 +95,17 @@ static int mdp_limit_release(struct inode *pInode, struct file *pFile)
 	/* scan through tasks that created by
 	 * this file node and release them
 	 */
+	mdp_cleanup_jobs_by_file(pFile);
 	cmdq_mdp_release_task_by_file_node((void *)pNode);
 
 	kfree(pFile->private_data);
 	pFile->private_data = NULL;
 
-	/* Free the readback slots this file node allocated. The 8.1 CMDQ
+	/* Free the readback slots this file allocated. The 8.1 CMDQ
 	 * core has no per-client write-address accounting, so walk the
 	 * slot table instead of cmdq_free_write_addr_by_node().
 	 */
-	mdp_free_readback_slots_by_node(pNode);
+	mdp_free_readback_slots_by_node(pFile);
 
 	CMDQ_VERBOSE("CMDQ driver release end\n");
 
@@ -118,6 +119,7 @@ static struct list_head job_mapping_list;
 struct mdp_job_mapping {
 	u64 id;
 	struct cmdqRecStruct *job;
+	struct file *fp;	/* file that submitted the job */
 	struct list_head list_entry;
 	struct ion_handle *handles[MAX_HANDLE_NUM];
 	int fds[MAX_HANDLE_NUM];
@@ -143,13 +145,13 @@ static u64 alloc_slot[SLOT_GROUP_NUM];
 static u64 alloc_slot_group;
 static DEFINE_MUTEX(rb_slot_list_mutex);
 
-static void mdp_free_readback_slots_by_node(struct cmdqFileNodeStruct *pNode)
+void mdp_free_readback_slots_by_node(struct file *pf)
 {
 	u32 i;
 
 	mutex_lock(&rb_slot_list_mutex);
 	for (i = 0; i < MAX_RB_SLOT_NUM; i++) {
-		if (rb_slot[i].fp != pNode)
+		if (rb_slot[i].fp != pf)
 			continue;
 		if (rb_slot[i].pa_start)
 			cmdqCoreFreeWriteAddress(rb_slot[i].pa_start);
@@ -161,6 +163,48 @@ static void mdp_free_readback_slots_by_node(struct cmdqFileNodeStruct *pNode)
 		rb_slot[i].fp = NULL;
 	}
 	mutex_unlock(&rb_slot_list_mutex);
+}
+
+static void mdp_free_mapping_job(struct mdp_job_mapping *mapping_job)
+{
+	struct cmdqRecStruct *handle = mapping_job->job;
+	u32 i;
+
+	for (i = 0; i < mapping_job->handle_count; i++)
+		mdp_ion_free_handle(mapping_job->handles[i]);
+
+	if (handle)
+		cmdq_task_destroy(handle);
+
+	kfree(mapping_job);
+}
+
+/*
+ * Reap every async job submitted through @pf. Runs from the fd release
+ * path (process death included): jobs are waited to completion first so
+ * the hardware never touches freed packet buffers or ION imports.
+ */
+void mdp_cleanup_jobs_by_file(struct file *pf)
+{
+	struct mdp_job_mapping *mapping_job, *tmp;
+	LIST_HEAD(orphans);
+
+	mutex_lock(&mdp_job_mapping_list_mutex);
+	list_for_each_entry_safe(mapping_job, tmp, &job_mapping_list,
+				 list_entry) {
+		if (mapping_job->fp != pf)
+			continue;
+		list_del_init(&mapping_job->list_entry);
+		list_add_tail(&mapping_job->list_entry, &orphans);
+	}
+	mutex_unlock(&mdp_job_mapping_list_mutex);
+
+	list_for_each_entry_safe(mapping_job, tmp, &orphans, list_entry) {
+		list_del_init(&mapping_job->list_entry);
+		if (mapping_job->job)
+			cmdq_mdp_wait(mapping_job->job, NULL);
+		mdp_free_mapping_job(mapping_job);
+	}
 }
 
 static dma_addr_t translate_read_id_ex(u32 read_id, u32 *slot_offset)
@@ -600,6 +644,8 @@ s32 mdp_ioctl_async_exec(struct file *pf, unsigned long param)
 	mapping_job = kzalloc(sizeof(*mapping_job), GFP_KERNEL);
 	if (!mapping_job)
 		return -ENOMEM;
+	mapping_job->fp = pf;
+	desc_private.node_private_data = pf ? pf->private_data : NULL;
 
 	if (copy_from_user(&user_job, (void *)param, sizeof(user_job))) {
 		CMDQ_ERR("copy mdp_submit from user fail\n");
@@ -698,6 +744,14 @@ s32 mdp_ioctl_async_exec(struct file *pf, unsigned long param)
 
 	if (copy_to_user((void *)param, &user_job, sizeof(user_job))) {
 		CMDQ_ERR("CMDQ_IOCTL_ASYNC_EXEC copy_to_user failed\n");
+		/* the job is already queued with an id the caller will never
+		 * learn; reap it here instead of leaking it forever
+		 */
+		mutex_lock(&mdp_job_mapping_list_mutex);
+		list_del_init(&mapping_job->list_entry);
+		mutex_unlock(&mdp_job_mapping_list_mutex);
+		cmdq_mdp_wait(handle, NULL);
+		mdp_free_mapping_job(mapping_job);
 		return -EFAULT;
 	}
 
@@ -709,7 +763,7 @@ s32 mdp_ioctl_async_wait(unsigned long param)
 	struct mdp_wait job_result;
 	struct cmdqRecStruct *handle = NULL;
 	/* backup value after task release */
-	s32 status, i;
+	s32 status;
 	u64 exec_cost = sched_clock();
 	struct mdp_job_mapping *mapping_job = NULL, *tmp = NULL;
 
@@ -773,14 +827,8 @@ s32 mdp_ioctl_async_wait(unsigned long param)
 		CMDQ_LOG("[warn]job wait and close cost:%lluus handle:0x%p\n",
 			exec_cost, handle);
 
-	for (i = 0; i < mapping_job->handle_count; i++)
-		mdp_ion_free_handle(mapping_job->handles[i]);
-
-	kfree(mapping_job);
-	CMDQ_SYSTRACE_BEGIN("%s destroy\n", __func__);
-	/* task now can release */
-	cmdq_task_destroy(handle);
-	CMDQ_SYSTRACE_END();
+	/* free ION handles, destroy the task, drop the mapping */
+	mdp_free_mapping_job(mapping_job);
 
 	return status;
 }

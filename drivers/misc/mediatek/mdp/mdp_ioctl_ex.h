@@ -15,6 +15,7 @@
 #define __MDP_IOCTL_EX_H__
 
 #include <linux/kernel.h>
+#include <linux/fs.h>
 #include <linux/platform_device.h>
 
 int mdp_limit_late_init(void);
@@ -25,5 +26,7 @@ s32 mdp_ioctl_async_wait(unsigned long param);
 s32 mdp_ioctl_alloc_readback_slots(void *fp, unsigned long param);
 s32 mdp_ioctl_free_readback_slots(void *fp, unsigned long param);
 s32 mdp_ioctl_read_readback_slots(unsigned long param);
+void mdp_cleanup_jobs_by_file(struct file *pf);
+void mdp_free_readback_slots_by_node(struct file *pf);
 
 #endif				/* __MDP_IOCTL_EX_H__ */

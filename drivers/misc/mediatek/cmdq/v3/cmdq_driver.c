@@ -176,12 +176,21 @@ static int cmdq_release(struct inode *pInode, struct file *pFile)
 	spin_unlock_irqrestore(&pNode->nodeLock, flags);
 
 	/* scan through tasks that created by
-	 * this file node and release them
+	 * this file node and release them.
+	 * MDP async jobs first: wait them out and destroy them so their
+	 * mappings, buffers and ION imports do not leak when the client
+	 * process dies without ASYNC_WAIT.
 	 */
+	mdp_cleanup_jobs_by_file(pFile);
 	cmdq_mdp_release_task_by_file_node((void *)pNode);
 
 	kfree(pFile->private_data);
 	pFile->private_data = NULL;
+
+	/* Free the readback slots this file allocated (after its jobs are
+	 * done, so no queued job can still write into them).
+	 */
+	mdp_free_readback_slots_by_node(pFile);
 
 	CMDQ_VERBOSE("CMDQ driver release end\n");
 
