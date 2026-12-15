@@ -1372,7 +1372,9 @@ static DEVICE_ATTR(charge_timeout, 0664, show_charge_timeout, store_charge_timeo
 static ssize_t show_voltage_now(struct device *dev,struct device_attribute *attr, char *buf)
 {
 	int voltage_now;
-	voltage_now = battery_get_bat_voltage();
+	/* battery_get_bat_voltage() returns mV; the power_supply sysfs ABI
+	 * (and healthd, which divides by 1000) expects microvolts. */
+	voltage_now = battery_get_bat_voltage() * 1000;
 	return sprintf(buf, "%d\n", voltage_now);
 }
 
