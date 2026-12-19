@@ -447,12 +447,23 @@ struct ion_handle *ion_alloc(struct ion_client *client, size_t len,
 	struct ion_heap *heap;
 	int ret;
 	unsigned long long start, end;
+	unsigned int heap_mask = ~0;
 #if defined(VENDOR_EDIT) && defined(CONFIG_OPPO_HEALTHINFO) && defined (CONFIG_OPPO_MEM_MONITOR)
 //Jiheng.Xie@TECH.BSP.Performance, 2019/07/11, add for ion wait monitor
 	unsigned long oppo_ionwait_start = jiffies;
 #endif /*VENDOR_EDIT*/
 	pr_debug("%s: len %zu align %zu heap_id_mask %u flags %x\n", __func__,
 		 len, align, heap_id_mask, flags);
+
+	/* AOSP Codec2 cannot pass a MediaTek heap id and requests all heaps
+	 * with ~0. On this heap layout that picks the MVA-only heaps
+	 * (PA2MVA/MAP_MVA), whose SG entries have no struct page, so mmap
+	 * installs unbacked PTEs and CPU access faults with SIGBUS.
+	 * Route the wildcard mask to the normal multimedia heap.
+	 */
+	if (heap_id_mask == heap_mask)
+		heap_id_mask = ION_HEAP_MULTIMEDIA_MASK;
+
 	/*
 	 * traverse the list of heaps available in this system in priority
 	 * order.  If the heap type is supported by the client, and matches the
