@@ -20,6 +20,7 @@
 #include <linux/sched.h>
 #include <linux/device.h>
 #include <linux/pm_wakeup.h>
+#include <linux/sysfs.h>
 #include <asm/current.h>
 #include <linux/uaccess.h>
 #include <linux/skbuff.h>
@@ -833,6 +834,463 @@ void GPS_event_cb(void)
 	wake_up(&GPS_wq);
 }
 
+/*
+ * Legacy gpsdrv sysfs interface expected by the stock MTK mnld.
+ *
+ * The stock gps_drv module registered a platform driver ("mediatek,gps")
+ * which exposed /sys/class/gpsdrv/gps/{pwrctl,suspend,status,state,pwrsave,
+ * rdelay}.  This tree builds the STP GPS driver directly into the kernel and
+ * does not carry that old platform driver; mnld therefore fails to read
+ * /sys/class/gpsdrv/gps/state on every fix callback and cannot track the GPS
+ * state machine.  Keep the same ABI here, backed by this driver state; chip
+ * power/reset remains owned by the WMT/STP open/close path.
+ */
+#define GPS_SYSFS_STATUS_MAX 32
+#define GPS_SYSFS_RDELAY_DEFAULT 50
+
+enum {
+	GPS_PWRCTL_UNSUPPORTED = 0xFF,
+	GPS_PWRCTL_OFF = 0x00,
+	GPS_PWRCTL_ON = 0x01,
+	GPS_PWRCTL_RST = 0x02,
+	GPS_PWRCTL_OFF_FORCE = 0x03,
+	GPS_PWRCTL_RST_FORCE = 0x04,
+	GPS_PWRCTL_MAX = 0x05,
+};
+
+enum {
+	GPS_PWR_UNSUPPORTED = 0xFF,
+	GPS_PWR_RESUME = 0x00,
+	GPS_PWR_SUSPEND = 0x01,
+	GPS_PWR_MAX = 0x02,
+};
+
+enum {
+	GPS_STATE_UNSUPPORTED = 0xFF,
+	GPS_STATE_OFF = 0x00,
+	GPS_STATE_INIT = 0x01,
+	GPS_STATE_START = 0x02,
+	GPS_STATE_STOP = 0x03,
+	GPS_STATE_DEC_FREQ = 0x04,
+	GPS_STATE_SLEEP = 0x05,
+	GPS_STATE_MAX = 0x06,
+};
+
+enum {
+	GPS_PWRSAVE_UNSUPPORTED = 0xFF,
+	GPS_PWRSAVE_DEC_FREQ = 0x00,
+	GPS_PWRSAVE_SLEEP = 0x01,
+	GPS_PWRSAVE_OFF = 0x02,
+	GPS_PWRSAVE_MAX = 0x03,
+};
+
+struct gps_status_item {
+	unsigned char year;
+	unsigned char month;
+	unsigned char day;
+	unsigned char hour;
+	unsigned char minute;
+	unsigned char sec;
+	unsigned char count;
+	unsigned char reason;
+};
+
+struct gps_sysfs_obj {
+	unsigned char pwrctl;
+	unsigned char suspend;
+	unsigned char state;
+	unsigned char pwrsave;
+	int rdelay;
+	struct kobject *kobj;
+	struct mutex lock;
+	int status_index;
+	struct gps_status_item status[GPS_SYSFS_STATUS_MAX];
+};
+
+static struct class *gpsdrv_class;
+static struct device *gpsdrv_dev;
+static struct gps_sysfs_obj gps_sysfs;
+
+static struct gps_sysfs_obj *gps_sysfs_get_obj(struct device *dev)
+{
+	if (!dev)
+		return NULL;
+
+	return dev_get_drvdata(dev);
+}
+
+static int gps_sysfs_parse_u8(const char *buf, size_t count,
+			      unsigned char *value)
+{
+	if (count < 1 || count > 2)
+		return -EINVAL;
+	if (count == 2 && buf[1] != '\n')
+		return -EINVAL;
+	if (buf[0] < '0' || buf[0] > '9')
+		return -EINVAL;
+
+	*value = (unsigned char)(buf[0] - '0');
+	return 0;
+}
+
+static ssize_t gps_sysfs_show_pwrctl(struct device *dev,
+				     struct device_attribute *attr, char *buf)
+{
+	struct gps_sysfs_obj *obj = gps_sysfs_get_obj(dev);
+	ssize_t ret;
+
+	if (!obj)
+		return 0;
+
+	mutex_lock(&obj->lock);
+	ret = scnprintf(buf, PAGE_SIZE, "%d\n", obj->pwrctl);
+	mutex_unlock(&obj->lock);
+	return ret;
+}
+
+static ssize_t gps_sysfs_store_pwrctl(struct device *dev,
+				      struct device_attribute *attr,
+				      const char *buf, size_t count)
+{
+	struct gps_sysfs_obj *obj = gps_sysfs_get_obj(dev);
+	unsigned char value;
+	int ret;
+
+	if (!obj)
+		return -ENODEV;
+
+	ret = gps_sysfs_parse_u8(buf, count, &value);
+	if (ret || value >= GPS_PWRCTL_MAX)
+		return -EINVAL;
+
+	mutex_lock(&obj->lock);
+	if (value == GPS_PWRCTL_RST || value == GPS_PWRCTL_RST_FORCE)
+		obj->pwrctl = GPS_PWRCTL_ON;
+	else
+		obj->pwrctl = value;
+	mutex_unlock(&obj->lock);
+
+	return count;
+}
+
+static ssize_t gps_sysfs_show_suspend(struct device *dev,
+				      struct device_attribute *attr, char *buf)
+{
+	struct gps_sysfs_obj *obj = gps_sysfs_get_obj(dev);
+	ssize_t ret;
+
+	if (!obj)
+		return 0;
+
+	mutex_lock(&obj->lock);
+	ret = scnprintf(buf, PAGE_SIZE, "%d\n", obj->suspend);
+	mutex_unlock(&obj->lock);
+	return ret;
+}
+
+static ssize_t gps_sysfs_store_suspend(struct device *dev,
+				       struct device_attribute *attr,
+				       const char *buf, size_t count)
+{
+	struct gps_sysfs_obj *obj = gps_sysfs_get_obj(dev);
+	unsigned char value;
+	bool changed;
+	int ret;
+
+	if (!obj)
+		return -ENODEV;
+
+	ret = gps_sysfs_parse_u8(buf, count, &value);
+	if (ret || value >= GPS_PWR_MAX)
+		return -EINVAL;
+
+	mutex_lock(&obj->lock);
+	changed = obj->suspend != value;
+	if (value == GPS_PWR_SUSPEND)
+		obj->pwrctl = GPS_PWRCTL_OFF;
+	obj->suspend = value;
+	mutex_unlock(&obj->lock);
+
+	if (changed && obj->kobj)
+		sysfs_notify(obj->kobj, NULL, "suspend");
+
+	return count;
+}
+
+static ssize_t gps_sysfs_show_status(struct device *dev,
+				     struct device_attribute *attr, char *buf)
+{
+	static const char * const reasons[] = {
+		"none", "init", "monitor", "wakeup", "TTFF", "force", "unknown"
+	};
+	struct gps_sysfs_obj *obj = gps_sysfs_get_obj(dev);
+	size_t len = 0;
+	int i;
+
+	if (!obj)
+		return 0;
+
+	mutex_lock(&obj->lock);
+	for (i = 0; i < GPS_SYSFS_STATUS_MAX; i++) {
+		struct gps_status_item *item = &obj->status[i];
+		const char *reason;
+
+		if (!item->month)
+			continue;
+		if (len >= PAGE_SIZE - 1)
+			break;
+
+		reason = (unsigned int)item->reason < ARRAY_SIZE(reasons) ?
+			 reasons[item->reason] : reasons[ARRAY_SIZE(reasons) - 1];
+		len += scnprintf(buf + len, PAGE_SIZE - len,
+				 "[%d] %.4d/%.2d/%.2d %.2d:%.2d:%.2d - %d, %s\n",
+				 i, item->year + 1900, item->month, item->day,
+				 item->hour, item->minute, item->sec,
+				 item->count, reason);
+	}
+	mutex_unlock(&obj->lock);
+
+	return len;
+}
+
+static ssize_t gps_sysfs_store_status(struct device *dev,
+				      struct device_attribute *attr,
+				      const char *buf, size_t count)
+{
+	struct gps_sysfs_obj *obj = gps_sysfs_get_obj(dev);
+	char tmp[64];
+	int year, mon, day, hour, minute, sec, cnt, reason;
+	size_t len;
+
+	if (!obj)
+		return -ENODEV;
+
+	len = min(count, sizeof(tmp) - 1);
+	memcpy(tmp, buf, len);
+	tmp[len] = '\0';
+
+	if (sscanf(tmp, "(%d/%d/%d %d:%d:%d) - %d/%d",
+		   &year, &mon, &day, &hour, &minute, &sec,
+		   &cnt, &reason) == 8) {
+		struct gps_status_item *item;
+		int idx;
+
+		mutex_lock(&obj->lock);
+		idx = obj->status_index % GPS_SYSFS_STATUS_MAX;
+		item = &obj->status[idx];
+		item->year = (unsigned char)year;
+		item->month = (unsigned char)mon;
+		item->day = (unsigned char)day;
+		item->hour = (unsigned char)hour;
+		item->minute = (unsigned char)minute;
+		item->sec = (unsigned char)sec;
+		item->count = (unsigned char)cnt;
+		item->reason = (unsigned char)reason;
+		obj->status_index++;
+		mutex_unlock(&obj->lock);
+	}
+
+	return count;
+}
+
+static ssize_t gps_sysfs_show_state(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	struct gps_sysfs_obj *obj = gps_sysfs_get_obj(dev);
+	ssize_t ret;
+
+	if (!obj)
+		return 0;
+
+	mutex_lock(&obj->lock);
+	ret = scnprintf(buf, PAGE_SIZE, "%d\n", obj->state);
+	mutex_unlock(&obj->lock);
+	return ret;
+}
+
+static ssize_t gps_sysfs_store_state(struct device *dev,
+				     struct device_attribute *attr,
+				     const char *buf, size_t count)
+{
+	struct gps_sysfs_obj *obj = gps_sysfs_get_obj(dev);
+	unsigned char value;
+	int ret;
+
+	if (!obj)
+		return -ENODEV;
+
+	ret = gps_sysfs_parse_u8(buf, count, &value);
+	if (ret || value >= GPS_STATE_MAX)
+		return -EINVAL;
+
+	mutex_lock(&obj->lock);
+	obj->state = value;
+	mutex_unlock(&obj->lock);
+
+	return count;
+}
+
+static ssize_t gps_sysfs_show_pwrsave(struct device *dev,
+				      struct device_attribute *attr, char *buf)
+{
+	struct gps_sysfs_obj *obj = gps_sysfs_get_obj(dev);
+	ssize_t ret;
+
+	if (!obj)
+		return 0;
+
+	mutex_lock(&obj->lock);
+	ret = scnprintf(buf, PAGE_SIZE, "%d\n", obj->pwrsave);
+	mutex_unlock(&obj->lock);
+	return ret;
+}
+
+static ssize_t gps_sysfs_store_pwrsave(struct device *dev,
+				       struct device_attribute *attr,
+				       const char *buf, size_t count)
+{
+	struct gps_sysfs_obj *obj = gps_sysfs_get_obj(dev);
+	unsigned char value;
+	int ret;
+
+	if (!obj)
+		return -ENODEV;
+
+	ret = gps_sysfs_parse_u8(buf, count, &value);
+	if (ret || value >= GPS_PWRSAVE_MAX)
+		return -EINVAL;
+
+	mutex_lock(&obj->lock);
+	obj->pwrsave = value;
+	mutex_unlock(&obj->lock);
+
+	return count;
+}
+
+static ssize_t gps_sysfs_show_rdelay(struct device *dev,
+				     struct device_attribute *attr, char *buf)
+{
+	struct gps_sysfs_obj *obj = gps_sysfs_get_obj(dev);
+	ssize_t ret;
+
+	if (!obj)
+		return 0;
+
+	mutex_lock(&obj->lock);
+	ret = scnprintf(buf, PAGE_SIZE, "%d\n", obj->rdelay);
+	mutex_unlock(&obj->lock);
+	return ret;
+}
+
+static ssize_t gps_sysfs_store_rdelay(struct device *dev,
+				      struct device_attribute *attr,
+				      const char *buf, size_t count)
+{
+	struct gps_sysfs_obj *obj = gps_sysfs_get_obj(dev);
+	long value;
+	int ret;
+
+	if (!obj)
+		return -ENODEV;
+
+	ret = kstrtol(buf, 10, &value);
+	if (ret || value < 0 || value >= 2000)
+		return -EINVAL;
+
+	mutex_lock(&obj->lock);
+	obj->rdelay = (int)value;
+	mutex_unlock(&obj->lock);
+
+	return count;
+}
+
+static DEVICE_ATTR(pwrctl, S_IWUSR | S_IWGRP | S_IRUGO,
+		   gps_sysfs_show_pwrctl, gps_sysfs_store_pwrctl);
+static DEVICE_ATTR(suspend, S_IWUSR | S_IWGRP | S_IRUGO,
+		   gps_sysfs_show_suspend, gps_sysfs_store_suspend);
+static DEVICE_ATTR(status, S_IWUSR | S_IWGRP | S_IRUGO,
+		   gps_sysfs_show_status, gps_sysfs_store_status);
+static DEVICE_ATTR(state, S_IWUSR | S_IWGRP | S_IRUGO,
+		   gps_sysfs_show_state, gps_sysfs_store_state);
+static DEVICE_ATTR(pwrsave, S_IWUSR | S_IWGRP | S_IRUGO,
+		   gps_sysfs_show_pwrsave, gps_sysfs_store_pwrsave);
+static DEVICE_ATTR(rdelay, S_IWUSR | S_IWGRP | S_IRUGO,
+		   gps_sysfs_show_rdelay, gps_sysfs_store_rdelay);
+
+static struct attribute *gps_sysfs_attrs[] = {
+	&dev_attr_pwrctl.attr,
+	&dev_attr_suspend.attr,
+	&dev_attr_status.attr,
+	&dev_attr_state.attr,
+	&dev_attr_pwrsave.attr,
+	&dev_attr_rdelay.attr,
+	NULL,
+};
+
+static const struct attribute_group gps_sysfs_attr_group = {
+	.attrs = gps_sysfs_attrs,
+};
+
+static int gps_sysfs_init(void)
+{
+	int ret;
+
+	mutex_init(&gps_sysfs.lock);
+	gps_sysfs.pwrctl = GPS_PWRCTL_OFF;
+	gps_sysfs.suspend = GPS_PWR_RESUME;
+	gps_sysfs.state = GPS_STATE_UNSUPPORTED;
+	gps_sysfs.pwrsave = GPS_PWRSAVE_UNSUPPORTED;
+	gps_sysfs.rdelay = GPS_SYSFS_RDELAY_DEFAULT;
+	gps_sysfs.status_index = 0;
+	memset(&gps_sysfs.status, 0, sizeof(gps_sysfs.status));
+
+	gpsdrv_class = class_create(THIS_MODULE, "gpsdrv");
+	if (IS_ERR(gpsdrv_class)) {
+		ret = PTR_ERR(gpsdrv_class);
+		gpsdrv_class = NULL;
+		pr_err("[gps_drv] failed to create gpsdrv class: %d\n", ret);
+		return ret;
+	}
+
+	gpsdrv_dev = device_create(gpsdrv_class, NULL, 0, &gps_sysfs, "gps");
+	if (IS_ERR(gpsdrv_dev)) {
+		ret = PTR_ERR(gpsdrv_dev);
+		gpsdrv_dev = NULL;
+		class_destroy(gpsdrv_class);
+		gpsdrv_class = NULL;
+		pr_err("[gps_drv] failed to create gpsdrv device: %d\n", ret);
+		return ret;
+	}
+
+	gps_sysfs.kobj = &gpsdrv_dev->kobj;
+	ret = sysfs_create_group(&gpsdrv_dev->kobj, &gps_sysfs_attr_group);
+	if (ret) {
+		pr_err("[gps_drv] failed to create gpsdrv attrs: %d\n", ret);
+		device_destroy(gpsdrv_class, 0);
+		gpsdrv_dev = NULL;
+		class_destroy(gpsdrv_class);
+		gpsdrv_class = NULL;
+		gps_sysfs.kobj = NULL;
+		return ret;
+	}
+
+	return 0;
+}
+
+static void gps_sysfs_exit(void)
+{
+	if (gpsdrv_dev) {
+		sysfs_remove_group(&gpsdrv_dev->kobj, &gps_sysfs_attr_group);
+		device_destroy(gpsdrv_class, 0);
+		gpsdrv_dev = NULL;
+		gps_sysfs.kobj = NULL;
+	}
+	if (gpsdrv_class) {
+		class_destroy(gpsdrv_class);
+		gpsdrv_class = NULL;
+	}
+}
+
 #if WMT_CREATE_NODE_DYNAMIC || REMOVE_MK_NODE
 struct class *stpgps_class;
 #endif
@@ -844,6 +1302,7 @@ static int GPS_init(void)
 	dev_t dev = MKDEV(GPS_major, 0);
 	int alloc_ret = 0;
 	int cdev_err = 0;
+	int sysfs_ret = 0;
 #if WMT_CREATE_NODE_DYNAMIC || REMOVE_MK_NODE
 	struct device *stpgps_dev = NULL;
 #endif
@@ -878,6 +1337,10 @@ static int GPS_init(void)
 	if (IS_ERR(stpgps_dev))
 		goto error;
 #endif
+	sysfs_ret = gps_sysfs_init();
+	if (sysfs_ret)
+		pr_warn("[gps_drv] gpsdrv sysfs init failed: %d\n", sysfs_ret);
+
 	pr_warn("%s driver(major %d) installed.\n", GPS_DRIVER_NAME, GPS_major);
 
 	wakeup_source_init(&gps_wake_lock, "gpswakelock");
@@ -892,11 +1355,12 @@ static int GPS_init(void)
 	return 0;
 
 error:
+	gps_sysfs_exit();
 
 #if WMT_CREATE_NODE_DYNAMIC || REMOVE_MK_NODE
-	if (!IS_ERR(stpgps_dev))
+	if (!IS_ERR_OR_NULL(stpgps_dev))
 		device_destroy(stpgps_class, dev);
-	if (!IS_ERR(stpgps_class)) {
+	if (!IS_ERR_OR_NULL(stpgps_class)) {
 		class_destroy(stpgps_class);
 		stpgps_class = NULL;
 	}
@@ -915,6 +1379,7 @@ static void GPS_exit(void)
 	dev_t dev = MKDEV(GPS_major, 0);
 
 	gps_chrdev_registered = false;
+	gps_sysfs_exit();
 #if WMT_CREATE_NODE_DYNAMIC || REMOVE_MK_NODE
 	device_destroy(stpgps_class, dev);
 	class_destroy(stpgps_class);
