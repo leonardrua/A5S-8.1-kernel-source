@@ -376,7 +376,14 @@ static int mt_charger_probe(struct platform_device *pdev)
 //Yanchao.Hu@ODM_WT.BSP.Storage.otg, 2018/11/16, Modify for summer otg_switch
 	mt_chg->usb_desc.set_property = mt_usb_set_property;
 	mt_chg->usb_desc.property_is_writeable = mt_usb_prop_is_writeable;
-	mt_chg->s_otg_switch = false; //default state
+	// Default to OTG enabled: stock ColorOS flips this via
+	// persist.sys.oppo.otg_support (its Settings toggle), which AOSP 10
+	// has no equivalent for. With the default false, the IDDIG interrupt
+	// handler ignores OTG cable insertion entirely
+	// (musb_get_porp_for_otg_switch() gate in mt_usb_ext_iddig_int), so
+	// USB host mode never activates. Userspace can still disable it by
+	// writing 0 to the otg_switch sysfs property.
+	mt_chg->s_otg_switch = true;
 #endif /*ODM_WT_EDIT*/
 
 	mt_chg->chg_psy = power_supply_register(&pdev->dev,
